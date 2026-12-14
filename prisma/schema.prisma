@@ -1,0 +1,188 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model User {
+  id              String    @id @default(uuid())
+  email           String    @unique
+  passwordHash    String
+  firstName       String?
+  lastName        String?
+  emailVerifiedAt DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  savedItems  SavedItem[]
+  collections Collection[]
+  tags        Tag[]
+  sessions    Session[]
+
+  @@map("users")
+}
+
+model Session {
+  id           String    @id @default(uuid())
+  userId       String
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash    String    @unique
+  userAgent    String?
+  ipAddress    String?
+  replacedById String?   @unique
+  replacedBy   Session?  @relation("SessionRotation", fields: [replacedById], references: [id], onDelete: SetNull)
+  replaced     Session?  @relation("SessionRotation")
+  revokedAt    DateTime?
+  expiresAt    DateTime
+  createdAt    DateTime  @default(now())
+
+  @@index([userId])
+  @@map("sessions")
+}
+
+enum ContentType {
+  ARTICLE
+  WEBSITE
+  VIDEO
+  SOCIAL_POST
+  IMAGE
+  DOCUMENT
+  CODE
+  DISCUSSION
+  OTHER
+}
+
+enum ExtractionStatus {
+  PENDING
+  EXTRACTING
+  COMPLETED
+  FAILED
+}
+
+model SavedItem {
+  id               String           @id @default(uuid())
+  userId           String
+  user             User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  originalUrl      String
+  normalizedUrl    String
+  title            String?
+  description      String?
+  siteName         String?
+  faviconUrl       String?
+  thumbnailUrl     String?
+  contentType      ContentType      @default(OTHER)
+  extractionStatus ExtractionStatus @default(PENDING)
+  extractionError  String?
+  isFavorite       Boolean          @default(false)
+  isArchived       Boolean          @default(false)
+  archivedAt       DateTime?
+  lastVisitedAt    DateTime?
+  createdAt        DateTime         @default(now())
+  updatedAt        DateTime         @updatedAt
+  // Managed by migration SQL: weighted tsvector + GIN index.
+  searchVector     Unsupported("tsvector")?
+
+  collections SavedItemCollection[]
+  tags        SavedItemTag[]
+  snapshots   ContentSnapshot[]
+
+  @@unique([userId, normalizedUrl])
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([userId, isFavorite])
+  @@index([userId, isArchived])
+  @@index([userId, contentType])
+  @@map("saved_items")
+}
+
+model Collection {
+  id             String   @id @default(uuid())
+  userId         String
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name           String
+  normalizedName String
+  description    String?
+  color          String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  items SavedItemCollection[]
+
+  @@unique([userId, normalizedName])
+  @@index([userId])
+  @@map("collections")
+}
+
+model SavedItemCollection {
+  savedItemId  String
+  collectionId String
+  createdAt    DateTime @default(now())
+
+  savedItem  SavedItem  @relation(fields: [savedItemId], references: [id], onDelete: Cascade)
+  collection Collection @relation(fields: [collectionId], references: [id], onDelete: Cascade)
+
+  @@id([savedItemId, collectionId])
+  @@index([collectionId])
+  @@map("saved_item_collections")
+}
+
+model Tag {
+  id             String   @id @default(uuid())
+  userId         String
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name           String
+  normalizedName String
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  items SavedItemTag[]
+
+  @@unique([userId, normalizedName])
+  @@index([userId])
+  @@map("tags")
+}
+
+model SavedItemTag {
+  savedItemId String
+  tagId       String
+  createdAt   DateTime @default(now())
+
+  savedItem SavedItem @relation(fields: [savedItemId], references: [id], onDelete: Cascade)
+  tag       Tag       @relation(fields: [tagId], references: [id], onDelete: Cascade)
+
+  @@id([savedItemId, tagId])
+  @@index([tagId])
+  @@map("saved_item_tags")
+}
+
+enum SnapshotType {
+  ORIGINAL_HTML
+  READER_CONTENT
+  PDF
+  IMAGE
+  SCREENSHOT
+}
+
+enum SnapshotStatus {
+  PENDING
+  CAPTURING
+  COMPLETED
+  FAILED
+}
+
+model ContentSnapshot {
+  id           String         @id @default(uuid())
+  savedItemId  String
+  savedItem    SavedItem      @relation(fields: [savedItemId], references: [id], onDelete: Cascade)
+  snapshotType SnapshotType
+  storageKey   String?
+  capturedAt   DateTime?
+  status       SnapshotStatus @default(PENDING)
+  metadata     Json?
+  createdAt    DateTime       @default(now())
+
+  @@index([savedItemId, createdAt(sort: Desc)])
+  @@map("content_snapshots")
+}
