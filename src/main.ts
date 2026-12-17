@@ -25,7 +25,11 @@ async function bootstrap() {
   app.useGlobalFilters(new HttpExceptionFilter());
 
   const frontendUrl = config.get<string>('FRONTEND_URL') ?? 'http://localhost:3001';
-  app.enableCors({ origin: [frontendUrl], credentials: true });
+  const allowedOrigins =
+    config.get<string>('NODE_ENV') === 'development'
+      ? [frontendUrl, 'http://localhost:3000', 'http://127.0.0.1:3000', 'http://localhost:3001', 'http://127.0.0.1:3001']
+      : [frontendUrl];
+  app.enableCors({ origin: allowedOrigins, credentials: true });
 
   const docConfig = new DocumentBuilder()
     .setTitle('Archive API')
