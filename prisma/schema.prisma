@@ -70,6 +70,7 @@ model SavedItem {
   normalizedUrl    String
   title            String?
   description      String?
+  readerContent    String?
   siteName         String?
   faviconUrl       String?
   thumbnailUrl     String?
@@ -83,7 +84,9 @@ model SavedItem {
   createdAt        DateTime         @default(now())
   updatedAt        DateTime         @updatedAt
   // Managed by migration SQL: weighted tsvector + GIN index.
-  searchVector     Unsupported("tsvector")?
+  // Prisma does not support PostgreSQL generated columns. The migration
+  // maintains this ordinary tsvector column with a database trigger.
+  searchVector     Unsupported("tsvector")? @default(dbgenerated("''::tsvector"))
 
   collections SavedItemCollection[]
   tags        SavedItemTag[]
@@ -94,6 +97,7 @@ model SavedItem {
   @@index([userId, isFavorite])
   @@index([userId, isArchived])
   @@index([userId, contentType])
+  @@index([searchVector], type: Gin)
   @@map("saved_items")
 }
 

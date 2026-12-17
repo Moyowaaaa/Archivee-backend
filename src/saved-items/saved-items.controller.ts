@@ -55,6 +55,16 @@ export class SavedItemsController {
     return this.savedItems.findOne(user.id, id);
   }
 
+  @Post(':id/extract')
+  @HttpCode(200)
+  @ApiOperation({ summary: 'Retry metadata extraction for a saved item' })
+  extract(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id', ParseUUIDPipe) id: string,
+  ): Promise<SavedItemResponseDto> {
+    return this.savedItems.extract(user.id, id);
+  }
+
   @Patch(':id')
   @ApiOperation({ summary: 'Update user-editable fields of a saved item' })
   update(

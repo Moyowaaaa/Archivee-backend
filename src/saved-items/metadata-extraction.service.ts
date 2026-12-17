@@ -61,6 +61,32 @@ function htmlTitle(html: string): string | null {
   return match?.[1] ? decodeHtml(match[1].replace(/<[^>]+>/g, '')) : null;
 }
 
+function linkImage(html: string): string | null {
+  for (const tag of html.match(/<link\b[^>]*>/gi) ?? []) {
+    const rel = attribute(tag, 'rel')?.toLowerCase().split(/\s+/) ?? [];
+    if (rel.includes('image_src')) return attribute(tag, 'href');
+  }
+  return null;
+}
+
+function readerText(html: string): string | null {
+  const source = /<article\b[^>]*>[\s\S]*?<\/article>/i.exec(html)?.[0]
+    ?? /<main\b[^>]*>[\s\S]*?<\/main>/i.exec(html)?.[0]
+    ?? /<body\b[^>]*>[\s\S]*?<\/body>/i.exec(html)?.[0]
+    ?? html;
+  const text = source
+    .replace(/<(script|style|noscript|svg|nav|footer|header|aside)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|h1|h2|h3|h4|blockquote|pre|section)>/gi, '\n\n')
+    .replace(/<[^>]+>/g, ' ');
+  const lines = decodeHtml(text)
+    .split(/\n{2,}/)
+    .map((line) => line.replace(/[ \t]+/g, ' ').trim())
+    .filter((line) => line.length > 0);
+  const result = lines.join('\n\n').slice(0, 100_000).trim();
+  return result || null;
+}
+
 async function readBody(response: Response): Promise<string> {
   const length = Number(response.headers.get('content-length') ?? 0);
   if (length > MAX_BYTES) throw new Error('Response is too large to extract safely');
@@ -103,7 +129,7 @@ export class MetadataExtractionService {
     }
   }
 
-  private async fetchMetadata(input: string): Promise<{ title?: string; description?: string; siteName?: string; faviconUrl?: string; thumbnailUrl?: string; contentType?: ContentType }> {
+  private async fetchMetadata(input: string): Promise<{ title?: string; description?: string; readerContent?: string; siteName?: string; faviconUrl?: string; thumbnailUrl?: string; contentType?: ContentType }> {
     let current = new URL(input);
     let response: Response | null = null;
     for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
@@ -124,13 +150,13 @@ export class MetadataExtractionService {
     if (!response?.ok) throw new Error(`Source returned HTTP ${response?.status ?? 0}`);
     const contentTypeHeader = response.headers.get('content-type')?.toLowerCase() ?? '';
     if (contentTypeHeader.includes('application/pdf')) return { siteName: current.hostname, contentType: ContentType.DOCUMENT, faviconUrl: `${current.origin}/favicon.ico` };
-    if (contentTypeHeader.startsWith('image/')) return { siteName: current.hostname, contentType: ContentType.IMAGE, faviconUrl: `${current.origin}/favicon.ico` };
+    if (contentTypeHeader.startsWith('image/')) return { siteName: current.hostname, contentType: ContentType.IMAGE, faviconUrl: `${current.origin}/favicon.ico`, thumbnailUrl: current.toString() };
     if (!contentTypeHeader.includes('html')) return { siteName: current.hostname, faviconUrl: `${current.origin}/favicon.ico` };
     const html = await readBody(response);
     const title = metaValue(html, ['og:title', 'twitter:title']) ?? htmlTitle(html);
     const description = metaValue(html, ['description', 'og:description', 'twitter:description']);
-    const image = metaValue(html, ['og:image', 'twitter:image']);
-    return { title: title || undefined, description: description || undefined, siteName: metaValue(html, ['og:site_name']) ?? current.hostname, faviconUrl: `${current.origin}/favicon.ico`, thumbnailUrl: image ? new URL(image, current).toString() : undefined, contentType: ContentType.ARTICLE };
+    const image = metaValue(html, ['og:image:secure_url', 'og:image', 'twitter:image', 'twitter:image:src']) ?? linkImage(html);
+    return { title: title || undefined, description: description || undefined, readerContent: readerText(html) ?? undefined, siteName: metaValue(html, ['og:site_name']) ?? current.hostname, faviconUrl: `${current.origin}/favicon.ico`, thumbnailUrl: image ? new URL(image, current).toString() : undefined, contentType: ContentType.ARTICLE };
   }
 }
 

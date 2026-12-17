@@ -36,6 +36,9 @@ export class SavedItemResponseDto {
   @ApiProperty({ nullable: true })
   description!: string | null;
 
+  @ApiProperty({ nullable: true, description: 'Plain-text readable content extracted from the source page' })
+  readerContent!: string | null;
+
   @ApiProperty({ nullable: true })
   siteName!: string | null;
 
@@ -96,6 +99,7 @@ type SavedItemRow = {
   normalizedUrl: string;
   title: string | null;
   description: string | null;
+  readerContent?: string | null;
   siteName: string | null;
   faviconUrl: string | null;
   thumbnailUrl: string | null;
@@ -119,6 +123,7 @@ export function toSavedItemResponse(item: SavedItemRow): SavedItemResponseDto {
     normalizedUrl: item.normalizedUrl,
     title: item.title,
     description: item.description,
+    readerContent: item.readerContent ?? null,
     siteName: item.siteName,
     faviconUrl: item.faviconUrl,
     thumbnailUrl: item.thumbnailUrl,

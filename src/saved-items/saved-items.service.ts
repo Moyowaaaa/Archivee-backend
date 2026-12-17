@@ -15,6 +15,7 @@ import {
   SavedItemResponseDto,
   toSavedItemResponse,
 } from './dto/saved-item-response.dto.js';
+import { MetadataExtractionService } from './metadata-extraction.service.js';
 
 const DEFAULT_LIMIT = 20;
 
@@ -48,7 +49,7 @@ function decodeCursor(raw: string): Cursor {
 
 @Injectable()
 export class SavedItemsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: PrismaService, private readonly metadata: MetadataExtractionService) {}
 
   async create(userId: string, dto: CreateSavedItemDto): Promise<SavedItemResponseDto> {
     let normalizedUrl: string;
@@ -62,7 +63,7 @@ export class SavedItemsService {
     await this.assertOwned(userId, dto.collectionIds, dto.tagIds);
 
     try {
-      return await this.prisma.$transaction(async (tx) => {
+      const response = await this.prisma.$transaction(async (tx) => {
         const item = await tx.savedItem.create({
           data: {
             userId,
@@ -92,6 +93,8 @@ export class SavedItemsService {
           include: INCLUDE_RELATIONS,
         });
       }).then(toSavedItemResponse);
+      void this.metadata.extract(userId, response.id).catch(() => undefined);
+      return response;
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
         const existing = await this.prisma.savedItem.findUnique({
@@ -106,6 +109,13 @@ export class SavedItemsService {
       }
       throw error;
     }
+  }
+
+  async extract(userId: string, id: string): Promise<SavedItemResponseDto> {
+    const item = await this.prisma.savedItem.findFirst({ where: { id, userId } });
+    if (!item) throw new NotFoundException('Saved item not found');
+    await this.metadata.extract(userId, id);
+    return this.findOne(userId, id);
   }
 
   async findAll(userId: string, query: QuerySavedItemsDto): Promise<PaginatedSavedItemsDto> {
