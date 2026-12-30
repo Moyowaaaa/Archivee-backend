@@ -1,4 +1,4 @@
-import { Injectable, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, Injectable, UnauthorizedException } from '@nestjs/common';
 import { PrismaService } from '../database/prisma.service.js';
 import { hashPassword, verifyPassword } from '../common/utils/crypto.util.js';
 import { toUserResponse, UserResponseDto } from './dto/user-response.dto.js';
@@ -14,9 +14,23 @@ export class UsersService {
 
   async updateProfile(
     id: string,
-    data: { firstName?: string; lastName?: string },
+    data: { firstName?: string; lastName?: string; defaultCollectionId?: string | null },
   ): Promise<UserResponseDto> {
-    const user = await this.prisma.user.update({ where: { id }, data });
+    if (data.defaultCollectionId) {
+      const owned = await this.prisma.collection.findFirst({
+        where: { id: data.defaultCollectionId, userId: id },
+        select: { id: true },
+      });
+      if (!owned) throw new BadRequestException('Choose one of your collections');
+    }
+    const user = await this.prisma.user.update({
+      where: { id },
+      data: {
+        ...(data.firstName !== undefined ? { firstName: data.firstName } : {}),
+        ...(data.lastName !== undefined ? { lastName: data.lastName } : {}),
+        ...(data.defaultCollectionId !== undefined ? { defaultCollectionId: data.defaultCollectionId } : {}),
+      },
+    });
     return toUserResponse(user);
   }
 

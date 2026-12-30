@@ -2,8 +2,11 @@ import {
   BadRequestException,
   ConflictException,
   Injectable,
+  Logger,
   NotFoundException,
+  OnApplicationBootstrap,
 } from '@nestjs/common';
+import { Cron, CronExpression } from '@nestjs/schedule';
 import { PrismaService } from '../database/prisma.service.js';
 import { Prisma } from '../generated/prisma/client.js';
 import { normalizeUrl, InvalidUrlError } from '../common/utils/url.util.js';
@@ -15,9 +18,12 @@ import {
   SavedItemResponseDto,
   toSavedItemResponse,
 } from './dto/saved-item-response.dto.js';
-import { MetadataExtractionService } from './metadata-extraction.service.js';
+import { LibraryStatsDto } from './dto/library-stats.dto.js';
+import { ExtractionQueueService } from './extraction-queue.service.js';
+import { LocalSnapshotService } from './local-snapshot.service.js';
 
 const DEFAULT_LIMIT = 20;
+export const TRASH_RETENTION_DAYS = 30;
 
 const INCLUDE_RELATIONS = {
   collections: { include: { collection: { select: { id: true, name: true, color: true } } } },
@@ -48,8 +54,20 @@ function decodeCursor(raw: string): Cursor {
 }
 
 @Injectable()
-export class SavedItemsService {
-  constructor(private readonly prisma: PrismaService, private readonly metadata: MetadataExtractionService) {}
+export class SavedItemsService implements OnApplicationBootstrap {
+  private readonly logger = new Logger(SavedItemsService.name);
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly snapshots: LocalSnapshotService,
+    private readonly queue: ExtractionQueueService,
+  ) {}
+
+  onApplicationBootstrap(): void {
+    void this.purgeExpiredTrash().catch((error: unknown) => {
+      this.logger.error('Trash purge failed', error instanceof Error ? error.stack : String(error));
+    });
+  }
 
   async create(userId: string, dto: CreateSavedItemDto): Promise<SavedItemResponseDto> {
     let normalizedUrl: string;
@@ -93,7 +111,7 @@ export class SavedItemsService {
           include: INCLUDE_RELATIONS,
         });
       }).then(toSavedItemResponse);
-      void this.metadata.extract(userId, response.id).catch(() => undefined);
+      this.queue.kick();
       return response;
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
@@ -101,6 +119,17 @@ export class SavedItemsService {
           where: { userId_normalizedUrl: { userId, normalizedUrl } },
           include: INCLUDE_RELATIONS,
         });
+        if (existing?.deletedAt) {
+          const restored = await this.prisma.savedItem.update({
+            where: { id: existing.id },
+            data: { deletedAt: null, isFavorite: dto.isFavorite ?? existing.isFavorite },
+            include: INCLUDE_RELATIONS,
+          });
+          if (restored.extractionStatus !== 'COMPLETED') {
+            await this.queue.requeue(restored.id);
+          }
+          return toSavedItemResponse(restored);
+        }
         throw new ConflictException({
           statusCode: 409,
           message: 'This URL is already saved',
@@ -112,10 +141,21 @@ export class SavedItemsService {
   }
 
   async extract(userId: string, id: string): Promise<SavedItemResponseDto> {
-    const item = await this.prisma.savedItem.findFirst({ where: { id, userId } });
+    const item = await this.prisma.savedItem.findFirst({ where: { id, userId, deletedAt: null } });
     if (!item) throw new NotFoundException('Saved item not found');
-    await this.metadata.extract(userId, id);
+    await this.queue.runNow(userId, id);
     return this.findOne(userId, id);
+  }
+
+  async content(userId: string, id: string): Promise<{ available: boolean; content: string | null; capturedAt: Date | null }> {
+    await this.assertExists(userId, id);
+    const snapshot = await this.snapshots.readReaderContent(userId, id);
+    return { available: Boolean(snapshot), content: snapshot?.content ?? null, capturedAt: snapshot?.capturedAt ?? null };
+  }
+
+  async asset(userId: string, id: string): Promise<{ bytes: Buffer; mimeType: string } | null> {
+    await this.assertExists(userId, id);
+    return this.snapshots.readAsset(id);
   }
 
   async findAll(userId: string, query: QuerySavedItemsDto): Promise<PaginatedSavedItemsDto> {
@@ -123,7 +163,7 @@ export class SavedItemsService {
     const sort = query.sort ?? 'newest';
     const cursor = query.cursor ? decodeCursor(query.cursor) : null;
 
-    const filters: Prisma.SavedItemWhereInput[] = [{ userId }];
+    const filters: Prisma.SavedItemWhereInput[] = [{ userId }, { deletedAt: null }];
     const q = query.q?.trim();
 
     if (q) {
@@ -218,6 +258,7 @@ export class SavedItemsService {
   ): Promise<string[]> {
     const conditions: Prisma.Sql[] = [
       Prisma.sql`si."userId" = ${userId}`,
+      Prisma.sql`si."deletedAt" IS NULL`,
       Prisma.sql`si."searchVector" @@ websearch_to_tsquery('english', ${q})`,
     ];
 
@@ -274,7 +315,7 @@ export class SavedItemsService {
 
   async findOne(userId: string, id: string): Promise<SavedItemResponseDto> {
     const item = await this.prisma.savedItem.findFirst({
-      where: { id, userId },
+      where: { id, userId, deletedAt: null },
       include: INCLUDE_RELATIONS,
     });
     if (!item) throw new NotFoundException('Saved item not found');
@@ -326,8 +367,76 @@ export class SavedItemsService {
   }
 
   async remove(userId: string, id: string): Promise<void> {
-    const result = await this.prisma.savedItem.deleteMany({ where: { id, userId } });
-    if (result.count === 0) throw new NotFoundException('Saved item not found');
+    await this.assertExists(userId, id);
+    await this.prisma.savedItem.update({ where: { id }, data: { deletedAt: new Date() } });
+  }
+
+  async stats(userId: string): Promise<LibraryStatsDto> {
+    const weekAgo = new Date(Date.now() - 7 * 86_400_000);
+    const [total, recent, favourites, trash, unread] = await Promise.all([
+      this.prisma.savedItem.count({ where: { userId, deletedAt: null } }),
+      this.prisma.savedItem.count({
+        where: { userId, deletedAt: null, createdAt: { gte: weekAgo } },
+      }),
+      this.prisma.savedItem.count({ where: { userId, deletedAt: null, isFavorite: true } }),
+      this.prisma.savedItem.count({ where: { userId, deletedAt: { not: null } } }),
+      this.prisma.savedItem.count({ where: { userId, deletedAt: null, lastVisitedAt: null } }),
+    ]);
+    return { total, recent, favourites, trash, unread };
+  }
+
+  async findTrash(userId: string): Promise<PaginatedSavedItemsDto> {
+    const rows = await this.prisma.savedItem.findMany({
+      where: { userId, deletedAt: { not: null } },
+      include: INCLUDE_RELATIONS,
+      orderBy: { deletedAt: 'desc' },
+    });
+    return { data: rows.map(toSavedItemResponse), nextCursor: null, hasMore: false };
+  }
+
+  async restore(userId: string, id: string): Promise<SavedItemResponseDto> {
+    const item = await this.prisma.savedItem.findFirst({ where: { id, userId, deletedAt: { not: null } } });
+    if (!item) throw new NotFoundException('Saved item not found');
+    const restored = await this.prisma.savedItem.update({
+      where: { id },
+      data: { deletedAt: null },
+      include: INCLUDE_RELATIONS,
+    });
+    if (restored.extractionStatus !== 'COMPLETED') {
+      await this.queue.requeue(restored.id);
+    }
+    return toSavedItemResponse(restored);
+  }
+
+  async purge(userId: string, id: string): Promise<void> {
+    const item = await this.prisma.savedItem.findFirst({ where: { id, userId, deletedAt: { not: null } } });
+    if (!item) throw new NotFoundException('Saved item not found');
+    await this.snapshots.removeItem(userId, id);
+    await this.prisma.savedItem.delete({ where: { id } });
+  }
+
+  async emptyTrash(userId: string): Promise<{ purged: number }> {
+    return { purged: await this.deleteTrashed({ userId, deletedAt: { not: null } }) };
+  }
+
+  /** Permanently removes anything that has sat in trash past the retention window. */
+  @Cron(CronExpression.EVERY_HOUR)
+  async purgeExpiredTrash(): Promise<number> {
+    const cutoff = new Date(Date.now() - TRASH_RETENTION_DAYS * 86_400_000);
+    return this.deleteTrashed({ deletedAt: { lt: cutoff } });
+  }
+
+  private async deleteTrashed(where: Prisma.SavedItemWhereInput): Promise<number> {
+    const rows = await this.prisma.savedItem.findMany({ where, select: { id: true, userId: true } });
+    let purged = 0;
+    for (const row of rows) {
+      // Repeating the filter in the delete spares an item restored a moment ago.
+      const { count } = await this.prisma.savedItem.deleteMany({ where: { ...where, id: row.id } });
+      if (!count) continue;
+      await this.snapshots.removeItem(row.userId, row.id);
+      purged += 1;
+    }
+    return purged;
   }
 
   async markVisited(userId: string, id: string): Promise<SavedItemResponseDto> {
@@ -341,7 +450,7 @@ export class SavedItemsService {
   }
 
   private async assertExists(userId: string, id: string): Promise<void> {
-    const found = await this.prisma.savedItem.findFirst({ where: { id, userId }, select: { id: true } });
+    const found = await this.prisma.savedItem.findFirst({ where: { id, userId, deletedAt: null }, select: { id: true } });
     if (!found) throw new NotFoundException('Saved item not found');
   }
 

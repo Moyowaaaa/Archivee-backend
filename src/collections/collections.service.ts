@@ -6,7 +6,9 @@ import { CreateCollectionDto } from './dto/create-collection.dto.js';
 import { UpdateCollectionDto } from './dto/update-collection.dto.js';
 import { CollectionResponseDto, toCollectionResponse } from './dto/collection-response.dto.js';
 
-const INCLUDE_COUNT = { _count: { select: { items: true } } } satisfies Prisma.CollectionInclude;
+const INCLUDE_COUNT = {
+  _count: { select: { items: { where: { savedItem: { deletedAt: null } } } } },
+} satisfies Prisma.CollectionInclude;
 
 @Injectable()
 export class CollectionsService {
@@ -111,7 +113,7 @@ export class CollectionsService {
 
   private async assertItemOwned(userId: string, savedItemId: string): Promise<void> {
     const row = await this.prisma.savedItem.findFirst({
-      where: { id: savedItemId, userId },
+      where: { id: savedItemId, userId, deletedAt: null },
       select: { id: true },
     });
     if (!row) throw new NotFoundException('Saved item not found');

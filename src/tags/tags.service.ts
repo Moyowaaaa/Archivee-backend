@@ -6,7 +6,9 @@ import { CreateTagDto } from './dto/create-tag.dto.js';
 import { UpdateTagDto } from './dto/update-tag.dto.js';
 import { TagResponseDto, toTagResponse } from './dto/tag-response.dto.js';
 
-const INCLUDE_COUNT = { _count: { select: { items: true } } } satisfies Prisma.TagInclude;
+const INCLUDE_COUNT = {
+  _count: { select: { items: { where: { savedItem: { deletedAt: null } } } } },
+} satisfies Prisma.TagInclude;
 
 @Injectable()
 export class TagsService {
@@ -81,7 +83,7 @@ export class TagsService {
 
   private async assertItemOwned(userId: string, savedItemId: string): Promise<void> {
     const row = await this.prisma.savedItem.findFirst({
-      where: { id: savedItemId, userId },
+      where: { id: savedItemId, userId, deletedAt: null },
       select: { id: true },
     });
     if (!row) throw new NotFoundException('Saved item not found');

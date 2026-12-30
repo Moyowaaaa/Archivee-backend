@@ -20,7 +20,10 @@ function makePrisma(overrides: Record<string, unknown> = {}) {
       findUnique: vi.fn(),
       findFirst: vi.fn(),
       findMany: vi.fn(),
+      update: vi.fn(),
+      delete: vi.fn(),
       deleteMany: vi.fn(),
+      count: vi.fn(),
     },
     collection: { count: vi.fn(async () => 0) },
     tag: { count: vi.fn(async () => 0) },
@@ -30,11 +33,21 @@ function makePrisma(overrides: Record<string, unknown> = {}) {
   };
 }
 
+function makeService(prisma: ReturnType<typeof makePrisma>) {
+  const queue = { kick: vi.fn(), requeue: vi.fn(async () => undefined), runNow: vi.fn(async () => undefined) };
+  const snapshots = { removeItem: vi.fn(async () => undefined) };
+  return {
+    service: new SavedItemsService(prisma as never, snapshots as never, queue as never),
+    queue,
+    snapshots,
+  };
+}
+
 describe('SavedItemsService', () => {
   describe('create', () => {
     it('stores the original URL unchanged and a normalised URL separately', async () => {
       const prisma = makePrisma();
-      const service = new SavedItemsService(prisma as never);
+      const { service, queue } = makeService(prisma);
 
       await service.create('user-1', { url: 'HTTPS://Example.com/Article/?utm_source=x#top' });
 
@@ -44,10 +57,11 @@ describe('SavedItemsService', () => {
       expect(data.userId).toBe('user-1');
       // Extraction has not happened: never pretend it has.
       expect(data.extractionStatus).toBeUndefined();
+      expect(queue.kick).toHaveBeenCalled();
     });
 
     it('rejects invalid and unsupported URLs with 400', async () => {
-      const service = new SavedItemsService(makePrisma() as never);
+      const { service } = makeService(makePrisma());
       await expect(service.create('user-1', { url: 'not a url' })).rejects.toBeInstanceOf(
         BadRequestException,
       );
@@ -70,7 +84,7 @@ describe('SavedItemsService', () => {
         normalizedUrl: 'https://example.com/a',
         userId: 'user-1',
       });
-      const service = new SavedItemsService(prisma as never);
+      const { service } = makeService(prisma);
 
       const error = await service
         .create('user-1', { url: 'https://example.com/a?utm_source=t' })
@@ -89,7 +103,7 @@ describe('SavedItemsService', () => {
     it('rejects collections that do not belong to the user', async () => {
       const prisma = makePrisma();
       prisma.collection.count.mockResolvedValue(0);
-      const service = new SavedItemsService(prisma as never);
+      const { service } = makeService(prisma);
 
       await expect(
         service.create('user-1', { url: 'https://example.com/a', collectionIds: ['other-users-collection'] }),
@@ -100,7 +114,7 @@ describe('SavedItemsService', () => {
     it('rejects tags that do not belong to the user', async () => {
       const prisma = makePrisma();
       prisma.tag.count.mockResolvedValue(0);
-      const service = new SavedItemsService(prisma as never);
+      const { service } = makeService(prisma);
 
       await expect(
         service.create('user-1', { url: 'https://example.com/a', tagIds: ['foreign-tag'] }),
@@ -136,7 +150,7 @@ describe('SavedItemsService', () => {
         { ...base, id: 'c', createdAt: new Date('2026-01-01') },
       ]);
 
-      const service = new SavedItemsService(prisma as never);
+      const { service } = makeService(prisma);
       const page = await service.findAll('user-1', { limit: 2 });
 
       expect(page.data).toHaveLength(2);
@@ -153,7 +167,7 @@ describe('SavedItemsService', () => {
     });
 
     it('rejects a tampered cursor with 400', async () => {
-      const service = new SavedItemsService(makePrisma() as never);
+      const { service } = makeService(makePrisma());
       await expect(service.findAll('user-1', { cursor: 'garbage' })).rejects.toBeInstanceOf(
         BadRequestException,
       );
@@ -164,25 +178,100 @@ describe('SavedItemsService', () => {
     it('findOne scopes by userId', async () => {
       const prisma = makePrisma();
       prisma.savedItem.findFirst.mockResolvedValue(null);
-      const service = new SavedItemsService(prisma as never);
+      const { service } = makeService(prisma);
 
       await expect(service.findOne('user-1', 'item-of-other-user')).rejects.toBeInstanceOf(
         NotFoundException,
       );
       expect(prisma.savedItem.findFirst).toHaveBeenCalledWith(
-        expect.objectContaining({ where: { id: 'item-of-other-user', userId: 'user-1' } }),
+        expect.objectContaining({ where: { id: 'item-of-other-user', userId: 'user-1', deletedAt: null } }),
       );
     });
 
-    it('remove scopes the delete by userId', async () => {
+    it('remove scopes the trash move by userId and keeps snapshots', async () => {
       const prisma = makePrisma();
-      prisma.savedItem.deleteMany.mockResolvedValue({ count: 0 });
-      const service = new SavedItemsService(prisma as never);
+      prisma.savedItem.findFirst.mockResolvedValue(null);
+      const { service, snapshots } = makeService(prisma);
 
       await expect(service.remove('user-1', 'other')).rejects.toBeInstanceOf(NotFoundException);
-      expect(prisma.savedItem.deleteMany).toHaveBeenCalledWith({
-        where: { id: 'other', userId: 'user-1' },
+      expect(prisma.savedItem.findFirst).toHaveBeenCalledWith({
+        where: { id: 'other', userId: 'user-1', deletedAt: null },
+        select: { id: true },
       });
+      expect(prisma.savedItem.update).not.toHaveBeenCalled();
+      expect(snapshots.removeItem).not.toHaveBeenCalled();
+    });
+
+    it('soft-deletes an owned item without wiping archived files', async () => {
+      const prisma = makePrisma();
+      prisma.savedItem.findFirst.mockResolvedValue({ id: 'item-1' });
+      prisma.savedItem.update.mockResolvedValue({});
+      const { service, snapshots } = makeService(prisma);
+
+      await service.remove('user-1', 'item-1');
+
+      expect(prisma.savedItem.update).toHaveBeenCalledWith({
+        where: { id: 'item-1' },
+        data: { deletedAt: expect.any(Date) },
+      });
+      expect(snapshots.removeItem).not.toHaveBeenCalled();
+    });
+
+    it('counts library totals for the caller, excluding trash from live shelves', async () => {
+      const prisma = makePrisma();
+      prisma.savedItem.count
+        .mockResolvedValueOnce(12)
+        .mockResolvedValueOnce(4)
+        .mockResolvedValueOnce(3)
+        .mockResolvedValueOnce(2)
+        .mockResolvedValueOnce(7);
+      const { service } = makeService(prisma);
+
+      await expect(service.stats('user-1')).resolves.toEqual({
+        total: 12,
+        recent: 4,
+        favourites: 3,
+        trash: 2,
+        unread: 7,
+      });
+      expect(prisma.savedItem.count).toHaveBeenNthCalledWith(1, {
+        where: { userId: 'user-1', deletedAt: null },
+      });
+      expect(prisma.savedItem.count).toHaveBeenNthCalledWith(4, {
+        where: { userId: 'user-1', deletedAt: { not: null } },
+      });
+      expect(prisma.savedItem.count).toHaveBeenNthCalledWith(5, {
+        where: { userId: 'user-1', deletedAt: null, lastVisitedAt: null },
+      });
+    });
+
+    it('purges a trashed item and then removes its snapshots', async () => {
+      const prisma = makePrisma();
+      prisma.savedItem.findFirst.mockResolvedValue({ id: 'item-1' });
+      prisma.savedItem.delete.mockResolvedValue({});
+      const { service, snapshots } = makeService(prisma);
+
+      await service.purge('user-1', 'item-1');
+
+      expect(snapshots.removeItem).toHaveBeenCalledWith('user-1', 'item-1');
+      expect(prisma.savedItem.delete).toHaveBeenCalledWith({ where: { id: 'item-1' } });
+    });
+
+    it('purges only trash older than 30 days, and keeps files of an item restored meanwhile', async () => {
+      const prisma = makePrisma();
+      prisma.savedItem.findMany.mockResolvedValue([
+        { id: 'old', userId: 'user-1' },
+        { id: 'restored', userId: 'user-1' },
+      ]);
+      prisma.savedItem.deleteMany.mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 0 });
+      const { service, snapshots } = makeService(prisma);
+
+      await expect(service.purgeExpiredTrash()).resolves.toBe(1);
+
+      const cutoff = prisma.savedItem.findMany.mock.calls[0][0].where.deletedAt.lt as Date;
+      expect(Math.round((Date.now() - cutoff.getTime()) / 86_400_000)).toBe(30);
+      expect(snapshots.removeItem).toHaveBeenCalledTimes(1);
+      expect(snapshots.removeItem).toHaveBeenCalledWith('user-1', 'old');
     });
   });
 });

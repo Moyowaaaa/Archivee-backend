@@ -31,7 +31,7 @@ export class QuerySavedItemsDto {
   @Max(100)
   limit?: number;
 
-  @ApiPropertyOptional({ description: 'Simple text search over title, description, siteName, url' })
+  @ApiPropertyOptional({ description: 'Full-text search over title, description, reader content, siteName, and url' })
   @IsOptional()
   @IsString()
   @MaxLength(200)

@@ -1,4 +1,4 @@
-import { IsOptional, IsString, MaxLength } from 'class-validator';
+import { IsOptional, IsString, IsUUID, MaxLength } from 'class-validator';
 import { ApiPropertyOptional } from '@nestjs/swagger';
 
 export class UpdateProfileDto {
@@ -13,4 +13,9 @@ export class UpdateProfileDto {
   @IsString()
   @MaxLength(100)
   lastName?: string;
+
+  @ApiPropertyOptional({ nullable: true, format: 'uuid', description: 'Collection used when saving a URL. Null means Inbox.' })
+  @IsOptional()
+  @IsUUID()
+  defaultCollectionId?: string | null;
 }

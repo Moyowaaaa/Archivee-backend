@@ -160,6 +160,39 @@ describe('Auth (e2e)', () => {
       .expect(401);
   });
 
+  it('sets a default collection and rejects another user\'s collection', async () => {
+    const login = await request(app.getHttpServer())
+      .post('/api/v1/auth/login')
+      .send({ email, password })
+      .expect(200);
+    const token = login.body.accessToken;
+    const collection = await request(app.getHttpServer())
+      .post('/api/v1/collections')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ name: `Shelf ${tag}` })
+      .expect(201);
+
+    const updated = await request(app.getHttpServer())
+      .patch('/api/v1/users/me')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ defaultCollectionId: collection.body.id })
+      .expect(200);
+    expect(updated.body.defaultCollectionId).toBe(collection.body.id);
+
+    const cleared = await request(app.getHttpServer())
+      .patch('/api/v1/users/me')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ defaultCollectionId: null })
+      .expect(200);
+    expect(cleared.body.defaultCollectionId).toBeNull();
+
+    await request(app.getHttpServer())
+      .patch('/api/v1/users/me')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ defaultCollectionId: '00000000-0000-4000-8000-000000000000' })
+      .expect(400);
+  });
+
   it('forbids unknown fields (mass assignment)', async () => {
     const login = await request(app.getHttpServer())
       .post('/api/v1/auth/login')

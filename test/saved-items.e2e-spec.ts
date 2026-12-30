@@ -251,12 +251,13 @@ describe('Saved items (e2e)', () => {
       .expect(200);
   });
 
-  it('deletes an item', async () => {
+  it('moves an item to trash, lists it, restores it, and can purge it', async () => {
     const created = await request(app.getHttpServer())
       .post('/api/v1/saved-items')
       .set(auth(tokenA))
       .send({ url: 'https://example.com/delete-me' })
       .expect(201);
+
     await request(app.getHttpServer())
       .delete(`/api/v1/saved-items/${created.body.id}`)
       .set(auth(tokenA))
@@ -265,6 +266,97 @@ describe('Saved items (e2e)', () => {
       .get(`/api/v1/saved-items/${created.body.id}`)
       .set(auth(tokenA))
       .expect(404);
+
+    const trash = await request(app.getHttpServer())
+      .get('/api/v1/saved-items/trash')
+      .set(auth(tokenA))
+      .expect(200);
+    expect(trash.body.data.some((item: { id: string; deletedAt: string | null }) => item.id === created.body.id && item.deletedAt)).toBe(true);
+
+    const restored = await request(app.getHttpServer())
+      .post(`/api/v1/saved-items/${created.body.id}/restore`)
+      .set(auth(tokenA))
+      .expect(200);
+    expect(restored.body.deletedAt).toBeNull();
+    await request(app.getHttpServer())
+      .get(`/api/v1/saved-items/${created.body.id}`)
+      .set(auth(tokenA))
+      .expect(200);
+
+    await request(app.getHttpServer())
+      .delete(`/api/v1/saved-items/${created.body.id}`)
+      .set(auth(tokenA))
+      .expect(204);
+    await request(app.getHttpServer())
+      .delete(`/api/v1/saved-items/${created.body.id}/purge`)
+      .set(auth(tokenA))
+      .expect(204);
+    await request(app.getHttpServer())
+      .post(`/api/v1/saved-items/${created.body.id}/restore`)
+      .set(auth(tokenA))
+      .expect(404);
+  });
+
+  it('restores a trashed item when the same URL is saved again', async () => {
+    const created = await request(app.getHttpServer())
+      .post('/api/v1/saved-items')
+      .set(auth(tokenA))
+      .send({ url: 'https://example.com/trash-resave' })
+      .expect(201);
+    await request(app.getHttpServer())
+      .delete(`/api/v1/saved-items/${created.body.id}`)
+      .set(auth(tokenA))
+      .expect(204);
+
+    const resaved = await request(app.getHttpServer())
+      .post('/api/v1/saved-items')
+      .set(auth(tokenA))
+      .send({ url: 'https://example.com/trash-resave' })
+      .expect(201);
+    expect(resaved.body.id).toBe(created.body.id);
+    expect(resaved.body.deletedAt).toBeNull();
+  });
+
+  it('returns library stats that exclude trashed items from live totals', async () => {
+    const beforeB = await request(app.getHttpServer())
+      .get('/api/v1/saved-items/stats')
+      .set(auth(tokenB))
+      .expect(200);
+    const live = await request(app.getHttpServer())
+      .post('/api/v1/saved-items')
+      .set(auth(tokenA))
+      .send({ url: `https://example.com/stats-live-${tag}` })
+      .expect(201);
+    const trashed = await request(app.getHttpServer())
+      .post('/api/v1/saved-items')
+      .set(auth(tokenA))
+      .send({ url: `https://example.com/stats-trash-${tag}` })
+      .expect(201);
+    await request(app.getHttpServer())
+      .patch(`/api/v1/saved-items/${live.body.id}`)
+      .set(auth(tokenA))
+      .send({ isFavorite: true })
+      .expect(200);
+    await request(app.getHttpServer())
+      .delete(`/api/v1/saved-items/${trashed.body.id}`)
+      .set(auth(tokenA))
+      .expect(204);
+
+    const stats = await request(app.getHttpServer())
+      .get('/api/v1/saved-items/stats')
+      .set(auth(tokenA))
+      .expect(200);
+    expect(stats.body.total).toBeGreaterThanOrEqual(1);
+    expect(stats.body.recent).toBeGreaterThanOrEqual(1);
+    expect(stats.body.favourites).toBeGreaterThanOrEqual(1);
+    expect(stats.body.trash).toBeGreaterThanOrEqual(1);
+    expect(stats.body.unread).toBeGreaterThanOrEqual(1);
+
+    const other = await request(app.getHttpServer())
+      .get('/api/v1/saved-items/stats')
+      .set(auth(tokenB))
+      .expect(200);
+    expect(other.body).toEqual(beforeB.body);
   });
 
   it('rejects assigning another user’s collection on create', async () => {
@@ -278,4 +370,57 @@ describe('Saved items (e2e)', () => {
       .send({ url: 'https://example.com/with-foreign-collection', collectionIds: [collectionB.id] })
       .expect(404);
   });
+  it('refuses to preview private addresses and invalid URLs', async () => {
+    await request(app.getHttpServer())
+      .post('/api/v1/saved-items/preview')
+      .set(auth(tokenA))
+      .send({ url: 'http://127.0.0.1:8000/health' })
+      .expect(422);
+    await request(app.getHttpServer())
+      .post('/api/v1/saved-items/preview')
+      .set(auth(tokenA))
+      .send({ url: 'file:///etc/passwd' })
+      .expect(400);
+    await request(app.getHttpServer())
+      .post('/api/v1/saved-items/preview')
+      .send({ url: 'https://example.com' })
+      .expect(401);
+  });
+
+  it('exports only the caller’s live items', async () => {
+    const token = await register(`e2e-sv-${tag}-export@example.com`);
+    const save = (url: string) =>
+      request(app.getHttpServer()).post('/api/v1/saved-items').set(auth(token)).send({ url }).expect(201);
+    await save('https://example.com/export-keep');
+    const gone = await save('https://example.com/export-trashed');
+    await request(app.getHttpServer()).delete(`/api/v1/saved-items/${gone.body.id}`).set(auth(token)).expect(204);
+
+    const res = await request(app.getHttpServer()).get('/api/v1/saved-items/export').set(auth(token)).expect(200);
+
+    expect(res.headers['content-disposition']).toContain('attachment');
+    expect(res.body.version).toBe(1);
+    expect(res.body.items.map((item: { url: string }) => item.url)).toEqual(['https://example.com/export-keep']);
+  });
+
+  it('empties only the caller’s trash', async () => {
+    const mine = await register(`e2e-sv-${tag}-empty@example.com`);
+    const theirs = await register(`e2e-sv-${tag}-other@example.com`);
+    const trash = async (token: string) => {
+      const saved = await request(app.getHttpServer())
+        .post('/api/v1/saved-items')
+        .set(auth(token))
+        .send({ url: 'https://example.com/empty-me' })
+        .expect(201);
+      await request(app.getHttpServer()).delete(`/api/v1/saved-items/${saved.body.id}`).set(auth(token)).expect(204);
+    };
+    await trash(mine);
+    await trash(theirs);
+
+    const res = await request(app.getHttpServer()).delete('/api/v1/saved-items/trash').set(auth(mine)).expect(200);
+    expect(res.body).toEqual({ purged: 1 });
+
+    const other = await request(app.getHttpServer()).get('/api/v1/saved-items/trash').set(auth(theirs)).expect(200);
+    expect(other.body.data).toHaveLength(1);
+  });
+
 });

@@ -84,6 +84,20 @@ describe('Search and hardening (e2e)', () => {
     expect(res.body.data.every((item: { id: string }) => item.id !== undefined)).toBe(true);
   });
 
+  it('finds items by archived reader text', async () => {
+    const id = await save(`https://example.com/fts-${tag}-reader`, 'Quiet notes');
+    await prisma.savedItem.update({
+      where: { id },
+      data: { readerContent: `The hidden ${tag} constellation appears only in the archived body.` },
+    });
+
+    const res = await request(app.getHttpServer())
+      .get(`/api/v1/saved-items?q=${tag}%20constellation`)
+      .set(auth())
+      .expect(200);
+    expect(res.body.data.some((item: { id: string }) => item.id === id)).toBe(true);
+  });
+
   it('searches description and URL, and supports phrase/boolean input', async () => {
     const id = await save(
       `https://example.com/fts-${tag}-3`,

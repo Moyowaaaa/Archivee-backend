@@ -75,6 +75,9 @@ export class SavedItemResponseDto {
   @ApiProperty({ format: 'date-time' })
   updatedAt!: Date;
 
+  @ApiProperty({ nullable: true, format: 'date-time' })
+  deletedAt!: Date | null;
+
   @ApiProperty({ type: [CollectionSummaryDto] })
   collections!: CollectionSummaryDto[];
 
@@ -112,6 +115,7 @@ type SavedItemRow = {
   lastVisitedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
+  deletedAt?: Date | null;
   collections?: { collection: { id: string; name: string; color: string | null } }[];
   tags?: { tag: { id: string; name: string } }[];
 };
@@ -136,6 +140,7 @@ export function toSavedItemResponse(item: SavedItemRow): SavedItemResponseDto {
     lastVisitedAt: item.lastVisitedAt,
     createdAt: item.createdAt,
     updatedAt: item.updatedAt,
+    deletedAt: item.deletedAt ?? null,
     collections: (item.collections ?? []).map((c) => ({
       id: c.collection.id,
       name: c.collection.name,

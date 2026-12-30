@@ -16,6 +16,9 @@ export class UserResponseDto {
   @ApiProperty({ nullable: true, format: 'date-time' })
   emailVerifiedAt!: Date | null;
 
+  @ApiProperty({ nullable: true, format: 'uuid' })
+  defaultCollectionId!: string | null;
+
   @ApiProperty({ format: 'date-time' })
   createdAt!: Date;
 
@@ -29,6 +32,7 @@ export function toUserResponse(user: {
   firstName: string | null;
   lastName: string | null;
   emailVerifiedAt: Date | null;
+  defaultCollectionId: string | null;
   createdAt: Date;
   updatedAt: Date;
 }): UserResponseDto {
@@ -38,6 +42,7 @@ export function toUserResponse(user: {
     firstName: user.firstName,
     lastName: user.lastName,
     emailVerifiedAt: user.emailVerifiedAt,
+    defaultCollectionId: user.defaultCollectionId,
     createdAt: user.createdAt,
     updatedAt: user.updatedAt,
   };

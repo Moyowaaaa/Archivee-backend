@@ -145,6 +145,7 @@ export class AuthService {
       firstName: string | null;
       lastName: string | null;
       emailVerifiedAt: Date | null;
+      defaultCollectionId: string | null;
       createdAt: Date;
       updatedAt: Date;
     },

@@ -1,11 +1,14 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, UnprocessableEntityException } from '@nestjs/common';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
-import { ContentType, ExtractionStatus } from '../generated/prisma/client.js';
+import { ContentType, ExtractionStatus, SnapshotType } from '../generated/prisma/client.js';
 import { PrismaService } from '../database/prisma.service.js';
+import { LocalSnapshotService } from './local-snapshot.service.js';
+import type { MetadataPreviewDto } from './dto/preview.dto.js';
 
 const MAX_REDIRECTS = 5;
 const MAX_BYTES = 1_000_000;
+const MAX_ASSET_BYTES = 10_000_000;
 const TIMEOUT_MS = 10_000;
 const USER_AGENT = 'ArchiveMetadataBot/1.0 (+https://archive.local)';
 
@@ -40,7 +43,12 @@ async function assertPublicHost(url: URL): Promise<void> {
 }
 
 function decodeHtml(value: string): string {
-  return value.replace(/&amp;/gi, '&').replace(/&quot;/gi, '"').replace(/&#39;/gi, "'").replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').replace(/\s+/g, ' ').trim();
+  const fromCode = (match: string, code: number) => (code <= 0x10ffff ? String.fromCodePoint(code) : match);
+  return value
+    .replace(/&#x([0-9a-f]+);/gi, (match, hex: string) => fromCode(match, parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (match, digits: string) => fromCode(match, Number(digits)))
+    .replace(/&quot;/gi, '"').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').replace(/&amp;/gi, '&')
+    .replace(/\s+/g, ' ').trim();
 }
 
 function attribute(tag: string, name: string): string | null {
@@ -110,35 +118,59 @@ async function readBody(response: Response): Promise<string> {
   return new TextDecoder().decode(merged);
 }
 
+async function readBinaryBody(response: Response): Promise<Uint8Array> {
+  const length = Number(response.headers.get('content-length') ?? 0);
+  if (length > MAX_ASSET_BYTES) throw new Error('Asset is too large to archive safely');
+  const buffer = new Uint8Array(await response.arrayBuffer());
+  if (buffer.byteLength > MAX_ASSET_BYTES) throw new Error('Asset is too large to archive safely');
+  return buffer;
+}
+
 @Injectable()
 export class MetadataExtractionService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: PrismaService, private readonly snapshots: LocalSnapshotService) {}
 
+  /** One extraction attempt. Failures throw; the queue decides whether to retry. */
   async extract(userId: string, savedItemId: string): Promise<void> {
-    const claimed = await this.prisma.savedItem.updateMany({ where: { id: savedItemId, userId }, data: { extractionStatus: ExtractionStatus.EXTRACTING, extractionError: null } });
-    if (claimed.count === 0) return;
     const item = await this.prisma.savedItem.findFirst({ where: { id: savedItemId, userId }, select: { originalUrl: true } });
     if (!item) return;
 
-    try {
-      const result = await this.fetchMetadata(item.originalUrl);
-      await this.prisma.savedItem.update({ where: { id: savedItemId }, data: { ...result, extractionStatus: ExtractionStatus.COMPLETED, extractionError: null } });
-    } catch (cause) {
-      const message = cause instanceof Error ? cause.message : 'Metadata extraction failed';
-      await this.prisma.savedItem.update({ where: { id: savedItemId }, data: { extractionStatus: ExtractionStatus.FAILED, extractionError: message.slice(0, 1000) } });
-    }
+    const { asset, ...metadata } = await this.fetchMetadata(item.originalUrl);
+    await this.prisma.savedItem.updateMany({
+      where: { id: savedItemId, userId },
+      data: { ...metadata, extractionStatus: ExtractionStatus.COMPLETED, extractionError: null, extractionNextAttemptAt: null },
+    });
+    if (metadata.readerContent) await this.snapshots.saveReaderContent(userId, savedItemId, metadata.readerContent);
+    if (asset) await this.snapshots.saveBinary(userId, savedItemId, asset.type, asset.bytes, asset.mimeType);
   }
 
-  private async fetchMetadata(input: string): Promise<{ title?: string; description?: string; readerContent?: string; siteName?: string; faviconUrl?: string; thumbnailUrl?: string; contentType?: ContentType }> {
+  /** What the save dialog shows before anything is stored. Downloads no assets. */
+  async preview(url: string): Promise<MetadataPreviewDto> {
+    let found: Awaited<ReturnType<MetadataExtractionService['fetchMetadata']>>;
+    try {
+      found = await this.fetchMetadata(url, false);
+    } catch {
+      throw new UnprocessableEntityException('No preview is available for this link');
+    }
+    const words = found.readerContent?.split(/\s+/).length ?? 0;
+    return {
+      title: found.title ?? null,
+      siteName: found.siteName ?? null,
+      description: found.description ?? null,
+      thumbnailUrl: found.thumbnailUrl ?? null,
+      contentType: found.contentType ?? ContentType.WEBSITE,
+      readMinutes: words >= 200 ? Math.round(words / 220) || 1 : null,
+    };
+  }
+
+  private async fetchMetadata(input: string, archive = true): Promise<{ title?: string; description?: string; readerContent?: string; siteName?: string; faviconUrl?: string; thumbnailUrl?: string; contentType?: ContentType; asset?: { type: SnapshotType; bytes: Uint8Array; mimeType: string } }> {
     let current = new URL(input);
     let response: Response | null = null;
     for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
       if (!['http:', 'https:'].includes(current.protocol)) throw new Error('Only http and https redirects are allowed');
       await assertPublicHost(current);
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
-      try { response = await fetch(current, { redirect: 'manual', headers: { 'user-agent': USER_AGENT, accept: 'text/html,application/xhtml+xml,application/pdf,image/*,*/*;q=0.1' }, signal: controller.signal }); }
-      finally { clearTimeout(timer); }
+      // The signal stays armed while the body is read, so a slow source cannot hold a worker.
+      response = await fetch(current, { redirect: 'manual', headers: { 'user-agent': USER_AGENT, accept: 'text/html,application/xhtml+xml,application/pdf,image/*,*/*;q=0.1' }, signal: AbortSignal.timeout(TIMEOUT_MS) });
       if (response.status >= 300 && response.status < 400) {
         const location = response.headers.get('location');
         if (!location || redirects === MAX_REDIRECTS) throw new Error('Too many redirects');
@@ -149,14 +181,38 @@ export class MetadataExtractionService {
     }
     if (!response?.ok) throw new Error(`Source returned HTTP ${response?.status ?? 0}`);
     const contentTypeHeader = response.headers.get('content-type')?.toLowerCase() ?? '';
-    if (contentTypeHeader.includes('application/pdf')) return { siteName: current.hostname, contentType: ContentType.DOCUMENT, faviconUrl: `${current.origin}/favicon.ico` };
-    if (contentTypeHeader.startsWith('image/')) return { siteName: current.hostname, contentType: ContentType.IMAGE, faviconUrl: `${current.origin}/favicon.ico`, thumbnailUrl: current.toString() };
+    if (!archive && !contentTypeHeader.includes('html')) await response.body?.cancel();
+    if (contentTypeHeader.includes('application/pdf')) return { siteName: current.hostname, contentType: ContentType.DOCUMENT, faviconUrl: `${current.origin}/favicon.ico`, asset: archive ? { type: SnapshotType.PDF, bytes: await readBinaryBody(response), mimeType: 'application/pdf' } : undefined };
+    if (contentTypeHeader.startsWith('image/')) return { siteName: current.hostname, contentType: ContentType.IMAGE, faviconUrl: `${current.origin}/favicon.ico`, thumbnailUrl: current.toString(), asset: archive ? { type: SnapshotType.IMAGE, bytes: await readBinaryBody(response), mimeType: contentTypeHeader.split(';')[0] } : undefined };
     if (!contentTypeHeader.includes('html')) return { siteName: current.hostname, faviconUrl: `${current.origin}/favicon.ico` };
     const html = await readBody(response);
     const title = metaValue(html, ['og:title', 'twitter:title']) ?? htmlTitle(html);
     const description = metaValue(html, ['description', 'og:description', 'twitter:description']);
     const image = metaValue(html, ['og:image:secure_url', 'og:image', 'twitter:image', 'twitter:image:src']) ?? linkImage(html);
-    return { title: title || undefined, description: description || undefined, readerContent: readerText(html) ?? undefined, siteName: metaValue(html, ['og:site_name']) ?? current.hostname, faviconUrl: `${current.origin}/favicon.ico`, thumbnailUrl: image ? new URL(image, current).toString() : undefined, contentType: ContentType.ARTICLE };
+    let asset: { type: SnapshotType; bytes: Uint8Array; mimeType: string } | undefined;
+    if (image && archive) {
+      try { asset = await this.fetchAsset(new URL(image, current).toString()); } catch { /* image archival is best effort */ }
+    }
+    return { title: title || undefined, description: description || undefined, readerContent: readerText(html) ?? undefined, siteName: metaValue(html, ['og:site_name']) ?? current.hostname, faviconUrl: `${current.origin}/favicon.ico`, thumbnailUrl: image ? new URL(image, current).toString() : undefined, contentType: ContentType.ARTICLE, asset };
+  }
+
+  private async fetchAsset(input: string): Promise<{ type: SnapshotType; bytes: Uint8Array; mimeType: string }> {
+    let current = new URL(input);
+    for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
+      await assertPublicHost(current);
+      const response = await fetch(current, { redirect: 'manual', headers: { 'user-agent': USER_AGENT, accept: 'image/*' }, signal: AbortSignal.timeout(TIMEOUT_MS) });
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get('location');
+        if (!location || redirects === MAX_REDIRECTS) throw new Error('Too many asset redirects');
+        current = new URL(location, current);
+        continue;
+      }
+      if (!response.ok) throw new Error(`Asset returned HTTP ${response.status}`);
+      const mimeType = response.headers.get('content-type')?.split(';')[0].toLowerCase() ?? '';
+      if (!mimeType.startsWith('image/')) throw new Error('Thumbnail is not an image');
+      return { type: SnapshotType.IMAGE, bytes: await readBinaryBody(response), mimeType };
+    }
+    throw new Error('Unable to fetch asset');
   }
 }
 

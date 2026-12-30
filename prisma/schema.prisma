@@ -13,15 +13,18 @@ model User {
   passwordHash    String
   firstName       String?
   lastName        String?
-  emailVerifiedAt DateTime?
-  createdAt       DateTime  @default(now())
-  updatedAt       DateTime  @updatedAt
+  emailVerifiedAt     DateTime?
+  defaultCollectionId String?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
 
-  savedItems  SavedItem[]
-  collections Collection[]
-  tags        Tag[]
-  sessions    Session[]
+  savedItems        SavedItem[]
+  collections       Collection[]
+  tags              Tag[]
+  sessions          Session[]
+  defaultCollection Collection?  @relation("DefaultCollection", fields: [defaultCollectionId], references: [id], onDelete: SetNull)
 
+  @@index([defaultCollectionId])
   @@map("users")
 }
 
@@ -77,12 +80,16 @@ model SavedItem {
   contentType      ContentType      @default(OTHER)
   extractionStatus ExtractionStatus @default(PENDING)
   extractionError  String?
+  extractionAttempts      Int       @default(0)
+  // Retry time while PENDING, lease expiry while EXTRACTING.
+  extractionNextAttemptAt DateTime?
   isFavorite       Boolean          @default(false)
   isArchived       Boolean          @default(false)
   archivedAt       DateTime?
   lastVisitedAt    DateTime?
   createdAt        DateTime         @default(now())
   updatedAt        DateTime         @updatedAt
+  deletedAt DateTime?
   // Managed by migration SQL: weighted tsvector + GIN index.
   // Prisma does not support PostgreSQL generated columns. The migration
   // maintains this ordinary tsvector column with a database trigger.
@@ -97,6 +104,8 @@ model SavedItem {
   @@index([userId, isFavorite])
   @@index([userId, isArchived])
   @@index([userId, contentType])
+  @@index([extractionStatus, extractionNextAttemptAt])
+  @@index([deletedAt])
   @@index([searchVector], type: Gin)
   @@map("saved_items")
 }
@@ -112,7 +121,8 @@ model Collection {
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
 
-  items SavedItemCollection[]
+  items           SavedItemCollection[]
+  defaultForUsers User[]                @relation("DefaultCollection")
 
   @@unique([userId, normalizedName])
   @@index([userId])

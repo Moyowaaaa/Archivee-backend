@@ -119,6 +119,20 @@ describe('Collections and tags (e2e)', () => {
     expect(details.body.itemCount).toBe(1);
     expect(details.body.savedItems.data).toHaveLength(1);
 
+    await request(app.getHttpServer())
+      .delete(`/api/v1/saved-items/${itemId}`)
+      .set(auth(tokenA))
+      .expect(204);
+    const afterTrash = await request(app.getHttpServer())
+      .get(`/api/v1/collections/${collection.body.id}`)
+      .set(auth(tokenA))
+      .expect(200);
+    expect(afterTrash.body.itemCount).toBe(0);
+    await request(app.getHttpServer())
+      .post(`/api/v1/saved-items/${itemId}/restore`)
+      .set(auth(tokenA))
+      .expect(200);
+
     const filtered = await request(app.getHttpServer())
       .get(`/api/v1/saved-items?collectionId=${collection.body.id}`)
       .set(auth(tokenA))

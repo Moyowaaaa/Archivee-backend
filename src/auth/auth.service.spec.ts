@@ -47,6 +47,7 @@ const baseUser = {
   firstName: null,
   lastName: null,
   emailVerifiedAt: null,
+  defaultCollectionId: null,
   createdAt: new Date(),
   updatedAt: new Date(),
 };
